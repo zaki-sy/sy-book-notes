@@ -10,7 +10,8 @@
 <meta name="apple-mobile-web-app-title" content="SY Book Notes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#faf8f5">
-<!-- SY Book Notes アプリ ver1.5（メモをフラットな見た目に・✎ メモを書ける・Xのポストの画像を出す・「↻ 最新にする」ボタン・アプリに戻ったら自動で読み直す）（GitHub Pagesに置くWebアプリ版）
+<!-- SY Book Notes アプリ ver1.6（iPhoneへのプッシュ通知：いちばん下の「🔔 通知をオンにする」・sw.js と組で使う）
+     ver1.5（メモをフラットな見た目に・✎ メモを書ける・Xのポストの画像を出す・「↻ 最新にする」ボタン・アプリに戻ったら自動で読み直す）（GitHub Pagesに置くWebアプリ版）
      画面（Googleの画面 ver1.5）と同じ見た目・機能。データは「受け取り」から合言葉つきでもらう。
      合言葉は、この端末の中（localStorage）にだけ保存する。ページの中には書かない。 -->
 <style>
@@ -72,6 +73,8 @@ h1{margin:0;font-size:32px;font-weight:800;color:#9b9792;letter-spacing:-.5px}
 mark{background:#ffe9a8;border-radius:3px}
 .foot{margin-top:40px;text-align:center}
 .loading{margin-top:40px;text-align:center;color:var(--sub);line-height:1.8}
+.pushbox{margin:18px 0 6px}
+.pushbox .notice{text-align:left}
 </style></head>
 <body><div class="wrap">
 <header><h1>SY Book Notes</h1><span class="day" id="day"></span></header>
@@ -303,7 +306,9 @@ function show(data, quiet) {
   }
   if (!current.length) { current = pickFive([]); todayTitle = '今日の5件'; }
   $('foot').innerHTML = '<a href="' + esc(D.dbUrl) + '" target="_blank"><button class="btn sub">Notionで開く</button></a>' +
+    '<div id="push" class="pushbox"></div>' +
     '<p><button class="tool" onclick="forget()">この端末の合言葉を消す</button></p>';
+  pushUI();
   // 検索中に新しいデータが届いたときは、入力中の文字を消さないよう、画面をそのままにする
   if (!(quiet && view === 'search')) go(view);
 }
@@ -352,7 +357,85 @@ function forget() {
   try { localStorage.removeItem(KEY); localStorage.removeItem(CACHE); } catch (e) {}
   D = null; askSecret('');
 }
+// ---------- プッシュ通知（ver1.6） ----------
+// Firebase の「ウェブアプリ」の設定と、Webプッシュの鍵（VAPIDキー）。人に見られても困らないもの
+var FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyBnv3cL_Itnndr-9OjB2HY286yoJvRH1s0',
+  authDomain: 'sy-book-notes.firebaseapp.com',
+  projectId: 'sy-book-notes',
+  messagingSenderId: '864824611892',
+  appId: '1:864824611892:web:538cc1f2f8640f9ffa2661'
+};
+var VAPID_KEY = 'BPuL_fkClow4iev4NmJjdKQ3LawHS7D1tsOzfaD6ysM1y97ZZjsu8xWFxbCzo4cjDLM9SsyVtBgK3CHRGRFk-dY';
+var PUSH = 'sybn_push';
+function pushReady() { return !!(FIREBASE_CONFIG.apiKey && VAPID_KEY); }
+function isIOS() { return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
+function isHomeApp() { return window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches; }
+function canPush() { return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window; }
+function devName() {
+  var u = navigator.userAgent;
+  return /iPad/.test(u) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad' : /iPhone/.test(u) ? 'iPhone' : /Mac/.test(u) ? 'Mac' : /Android/.test(u) ? 'Android' : 'パソコン';
+}
+function pushOn() { try { return !!localStorage.getItem(PUSH) && Notification.permission === 'granted'; } catch (e) { return false; } }
+function pushUI(msg) {
+  var el = $('push');
+  if (!el) return;
+  var h = '';
+  if (!pushReady()) h = '';
+  else if (pushOn()) h = '<p class="hint">🔔 この端末の通知はオンです（毎日18時台）</p><button class="tool" id="ptest">テストの通知を送る</button>';
+  else if (isIOS() && !isHomeApp()) h = '<p class="hint">🔔 通知を受け取るには、ホーム画面の SY Book Notes のアイコンから開いてください。</p>';
+  else if (!canPush()) h = '<p class="hint">この端末では通知を使えません。</p>';
+  else if (Notification.permission === 'denied') h = '<p class="hint">🔕 通知が止められています。iPhoneの「設定」→「通知」→「SY Book Notes」で「通知を許可」をオンにしてから、もう一度開いてください。</p>';
+  else h = '<button class="btn sub" id="pon">🔔 通知をオンにする</button><p class="hint">毎日18時台に、ハイライトを1つ通知でお知らせします。</p>';
+  el.innerHTML = h + (msg ? '<div class="notice">' + esc(msg) + '</div>' : '');
+  if ($('pon')) $('pon').onclick = turnOnPush;
+  if ($('ptest')) $('ptest').onclick = function () {
+    var b = $('ptest'); b.disabled = true; b.textContent = '送っています…';
+    api({ action: 'pushTest' }).then(function () { toast('テストの通知を送りました'); pushUI(); }, function (e) { pushUI('送れませんでした：' + e.message); });
+  };
+}
+// Firebase から、この端末の宛先をもらう（はじめてのときは許可を聞く）
+function getPushToken() {
+  return navigator.serviceWorker.register('sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function (reg) {
+    return Promise.all([
+      import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'),
+      import('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js')
+    ]).then(function (m) {
+      var app = m[0].getApps().length ? m[0].getApp() : m[0].initializeApp(FIREBASE_CONFIG);
+      return m[1].getToken(m[1].getMessaging(app), { vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
+    });
+  });
+}
+function turnOnPush() {
+  var b = $('pon'); b.disabled = true; b.textContent = '準備しています…';
+  Notification.requestPermission().then(function (p) {
+    if (p !== 'granted') { pushUI(); return; }
+    return getPushToken().then(function (t) {
+      if (!t) throw new Error('通知の宛先をもらえませんでした');
+      return api({ action: 'push', token: t, name: devName() }).then(function () {
+        try { localStorage.setItem(PUSH, JSON.stringify({ t: t, at: Date.now() })); } catch (e) {}
+        pushUI(); toast('通知をオンにしました');
+      });
+    });
+  }).catch(function (e) {
+    pushUI('通知をオンにできませんでした：' + (e && e.message || e) + '。少し待ってから、もう一度押してください。');
+  });
+}
+// 宛先は変わることがあるので、7日に1回、もらい直して知らせる
+function refreshPush() {
+  if (!pushReady() || !pushOn() || !secret()) return;
+  var s = {};
+  try { s = JSON.parse(localStorage.getItem(PUSH)) || {}; } catch (e) {}
+  if (Date.now() - (s.at || 0) < 7 * 864e5) return;
+  getPushToken().then(function (t) {
+    if (!t) return;
+    return api({ action: 'push', token: t, name: devName() }).then(function () {
+      try { localStorage.setItem(PUSH, JSON.stringify({ t: t, at: Date.now() })); } catch (e) {}
+    });
+  }).catch(function () {});
+}
 // 前に読んだデータがあれば、すぐに出してから、新しいデータを読む
 try { var c = JSON.parse(localStorage.getItem(CACHE) || 'null'); if (c && secret()) { c.now = Date.now(); show(c); } } catch (e) {}
 load();
+refreshPush();
 </script></body></html>
